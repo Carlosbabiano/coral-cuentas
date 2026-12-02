@@ -816,7 +816,7 @@ function refrescarSilencioso() { refrescar(); }
 // ======================================================================
 // Formulario de apunte (nuevo o editar)
 // ======================================================================
-function formMovimiento({ mov = null, tipo = 'gasto' } = {}) {
+function formMovimiento({ mov = null, tipo = 'gasto', base = null, alGuardar = null } = {}) {
   const editando = !!mov;
   const cuentasActivas = E.cuentas.filter(c => c.activa || c.id === mov?.cuenta_id || c.id === mov?.cuenta_destino_id);
   if (!cuentasActivas.length) return tostada('Primero crea una cuenta en Tesorería.', { error: true });
@@ -899,7 +899,15 @@ function formMovimiento({ mov = null, tipo = 'gasto' } = {}) {
   };
   $$('input[name=tipo]', f).forEach(r => r.addEventListener('change', () => { pintarTipo(); avisarPrevio(); }));
   ['#m-fecha', '#m-cuenta', '#m-desde', '#m-hacia'].forEach(s => $(s, f).addEventListener('change', avisarPrevio));
-  pintarTipo(); avisarPrevio();
+  if (base) {   // apunte nuevo con datos ya rellenos (p. ej., al cumplirse una previsión)
+    if (base.importe) $('#m-importe', f).value = numInput(base.importe);
+    if (base.fecha) $('#m-fecha', f).value = base.fecha;
+    if (base.concepto) $('#m-concepto', f).value = base.concepto;
+    if (base.notas) $('#m-notas', f).value = base.notas;
+  }
+  pintarTipo();
+  if (base?.categoria_id) $('#m-cat', f).value = base.categoria_id;
+  avisarPrevio();
 
   const imp = $('#m-importe', f), fec = $('#m-fecha', f), con = $('#m-concepto', f), cat = $('#m-cat', f), hacia = $('#m-hacia', f);
   const validar = {
@@ -943,6 +951,8 @@ function formMovimiento({ mov = null, tipo = 'gasto' } = {}) {
           tostada(`Apunte nº ${mov.numero} actualizado`, { deshacer: async () => { await q(sb.from('movimientos').update(antes).eq('id', mov.id)); await refrescar(); } });
         } else {
           const nuevo = await q(sb.from('movimientos').insert(datos).select().single());
+          let deshacerExtra = null;
+          if (alGuardar) { try { deshacerExtra = await alGuardar(nuevo); } catch { /* el apunte ya está guardado */ } }
           let avisoSubida = '';
           if (archivos.length && t !== 'traspaso') {
             try { await subirJustificantes(nuevo, archivos); } catch (err) { avisoSubida = ` El justificante no se pudo subir: ${mensajeError(err)}`; }
@@ -954,6 +964,7 @@ function formMovimiento({ mov = null, tipo = 'gasto' } = {}) {
             error: !!avisoSubida,
             deshacer: avisoSubida ? null : async () => {
               await q(sb.from('movimientos').update({ anulado: true, motivo_anulacion: 'Deshecho justo después de apuntarlo' }).eq('id', nuevo.id));
+              if (deshacerExtra) await deshacerExtra();
               await refrescar();
             },
           });
@@ -972,10 +983,11 @@ function formMovimiento({ mov = null, tipo = 'gasto' } = {}) {
 async function vistaTesoreria() {
   const v = $('#vista');
   v.innerHTML = esqueleto(3);
-  let concs;
+  let concs, prev;
   try {
-    await cargarSaldos();
-    concs = await q(sb.from('conciliaciones').select('*').order('fecha', { ascending: false }).order('creado_en', { ascending: false }).limit(300));
+    [, concs, prev] = await Promise.all([cargarSaldos(),
+      q(sb.from('conciliaciones').select('*').order('fecha', { ascending: false }).order('creado_en', { ascending: false }).limit(300)),
+      datosPrevision()]);
   } catch (e) { return errorVista(v, e, vistaTesoreria); }
   const ultima = id => concs.find(c => c.cuenta_id === id);
   const activas = E.cuentas.filter(c => c.activa), cerradas = E.cuentas.filter(c => !c.activa);
@@ -1011,12 +1023,14 @@ async function vistaTesoreria() {
       : `<div class="vacio">${ico('banco')}<h2>No hay cuentas</h2><p>Añade la caja de efectivo y las cuentas del banco con su saldo actual.</p></div>`}
     ${cerradas.length ? `<details class="seccion"><summary>Cuentas cerradas (${cerradas.length})</summary>
       <div class="rejilla rejilla-2" style="margin-top:var(--space-3)">${cerradas.map(tarjeta).join('')}</div></details>` : ''}
+    <div id="prevision"></div>
     <section class="seccion tarjeta" aria-labelledby="t-como"><h2 id="t-como">Cómo cuadrar las cuentas</h2>
       <p class="muted" style="margin-top:var(--space-2);max-width:70ch">Cada mes, abre el extracto del banco y pulsa «Cuadrar con el extracto»: escribe el saldo que pone el banco en una fecha y la app te dirá si coincide con lo apuntado. Para la caja, cuenta el efectivo y usa «Contar el efectivo». Si no cuadra, suele faltar algún apunte o haber un importe mal escrito.</p></section>`;
 
   $('#b-nueva-cuenta')?.addEventListener('click', () => formCuenta());
   $$('[data-editar-cuenta]').forEach(b => b.addEventListener('click', () => formCuenta(cuenta(b.dataset.editarCuenta))));
   $$('[data-cuadrar]').forEach(b => b.addEventListener('click', () => formCuadre(cuenta(b.dataset.cuadrar))));
+  pintarPrevision($('#prevision'), prev, total);
 }
 
 function formCuenta(c = null) {
@@ -1115,6 +1129,379 @@ function formCuadre(c) {
     });
   });
   saldo.focus();
+}
+
+// ======================================================================
+// Previsión de tesorería: saldo de los próximos meses con lo que se espera cobrar y pagar
+// ======================================================================
+const REPETICION = { no: 'Una sola vez', mensual: 'Cada mes', trimestral: 'Cada trimestre', anual: 'Cada año' };
+const PASO_MESES = { mensual: 1, trimestral: 3, anual: 12 };
+const DIAS_COBRO_FACTURA = 30;
+const fmtMes = new Intl.DateTimeFormat('es-ES', { month: 'long', year: 'numeric' });
+const fmtMesCorto = new Intl.DateTimeFormat('es-ES', { month: 'short' });
+const fmtEurCorto = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+const mesDe = iso => iso.slice(0, 7);
+const fechaDeMes = ym => new Date(ym + '-15T12:00:00');
+const nombreMes = ym => { const t = fmtMes.format(fechaDeMes(ym)); return t[0].toUpperCase() + t.slice(1); };
+function sumarMeses(iso, n) {
+  const [a, m, d] = iso.split('-').map(Number);
+  const total = a * 12 + (m - 1) + n, na = Math.floor(total / 12), nm = (total % 12) + 1;
+  const dia = Math.min(d, new Date(na, nm, 0).getDate());
+  return `${na}-${String(nm).padStart(2, '0')}-${String(dia).padStart(2, '0')}`;
+}
+const finDeMes = ym => { const [a, m] = ym.split('-').map(Number); return `${ym}-${String(new Date(a, m, 0).getDate()).padStart(2, '0')}`; };
+
+async function datosPrevision() {
+  const [manuales, facturas, subs, cobros] = await Promise.all([
+    q(sb.from('previsiones').select('*').eq('estado', 'activa').order('fecha')),
+    q(sb.from('documentos').select('*').eq('tipo', 'factura').eq('estado', 'emitida').order('fecha')),
+    q(sb.from('subvenciones').select('*').in('estado', ['concedida', 'justificada'])),
+    q(sb.from('movimientos').select('subvencion_id, importe').not('subvencion_id', 'is', null).eq('anulado', false)),
+  ]);
+  const cobrado = id => cobros.filter(c => c.subvencion_id === id).reduce((a, c) => a + Number(c.importe), 0);
+  const subsPend = subs.map(s => ({ ...s, pendiente: redondear(Number(s.concedido || 0) - cobrado(s.id)) })).filter(s => s.pendiente > 0);
+  return { manuales, facturas, subsPend };
+}
+
+// Cada ingreso o gasto esperado hasta «fin». Lo atrasado (fecha pasada y sin cumplir) cuenta como si llegara hoy.
+function ocurrencias(D, fin) {
+  const h = hoy(), lista = [];
+  D.manuales.forEach(p => {
+    const paso = PASO_MESES[p.repeticion];
+    for (let k = 0; k < 400; k++) {
+      const f = paso ? sumarMeses(p.fecha, k * paso) : p.fecha;
+      if (f > fin || (p.hasta && f > p.hasta)) break;
+      lista.push({ clave: `p-${p.id}-${k}`, origen: 'prevision', prev: p, primera: k === 0, tipo: p.tipo, concepto: p.concepto, importe: Number(p.importe), fecha: f });
+      if (!paso) break;
+    }
+  });
+  D.facturas.forEach(doc => {
+    const f = sumarDias(doc.fecha, DIAS_COBRO_FACTURA);
+    if (f <= fin) lista.push({ clave: `f-${doc.id}`, origen: 'factura', doc, tipo: 'ingreso', concepto: `Factura ${doc.codigo}${doc.cliente?.nombre ? ` · ${doc.cliente.nombre}` : ''}`, importe: Number(doc.total), fecha: f });
+  });
+  D.subsPend.forEach(s => {
+    if (s.cobro_previsto && s.cobro_previsto <= fin)
+      lista.push({ clave: `s-${s.id}`, origen: 'subvencion', sub: s, tipo: 'ingreso', concepto: `Subvención: ${s.convocatoria}`, importe: s.pendiente, fecha: s.cobro_previsto });
+  });
+  lista.forEach(o => { o.atrasada = o.fecha < h; o.efectiva = o.atrasada ? h : o.fecha; });
+  // Mismo día: primero los gastos, para no esconder un bache
+  return lista.sort((a, b) => a.efectiva.localeCompare(b.efectiva) || (a.tipo === b.tipo ? a.fecha.localeCompare(b.fecha) : a.tipo === 'gasto' ? -1 : 1));
+}
+
+function serieMensual(lista, saldo0, meses) {
+  const ym0 = mesDe(hoy()), filas = [];
+  let saldo = saldo0, minimo = { saldo: saldo0, fecha: hoy() };
+  for (let i = 0; i < meses; i++) {
+    const ym = mesDe(sumarMeses(ym0 + '-01', i));
+    const items = lista.filter(o => mesDe(o.efectiva) === ym);
+    let ingresos = 0, gastos = 0;
+    items.forEach(o => {
+      if (o.tipo === 'ingreso') { ingresos += o.importe; saldo += o.importe; } else { gastos += o.importe; saldo -= o.importe; }
+      if (saldo < minimo.saldo - 0.005) minimo = { saldo: redondear(saldo), fecha: o.efectiva };
+    });
+    filas.push({ ym, ingresos: redondear(ingresos), gastos: redondear(gastos), saldo: redondear(saldo), items });
+  }
+  return { filas, minimo };
+}
+
+function marcasEje(min, max) {
+  if (max - min < 1) max = min + 100;
+  const bruto = (max - min) / 4, pot = 10 ** Math.floor(Math.log10(bruto));
+  const paso = [1, 2, 2.5, 5, 10].map(x => x * pot).find(x => x >= bruto);
+  const marcas = [];
+  for (let v = Math.floor(min / paso) * paso; v <= Math.ceil(max / paso) * paso + paso / 2; v += paso) marcas.push(Math.round(v * 100) / 100);
+  return marcas;
+}
+
+// Línea del saldo previsto: un punto hoy y otro al final de cada mes. Tooltip con ratón, dedo o flechas del teclado.
+function pintarGrafico(cont, puntos) {
+  const dibujar = () => {
+    const w = Math.max(280, Math.floor(cont.clientWidth)), h = 220, iz = 68, de = 16, ar = 12, ab = 30;
+    const vals = puntos.map(p => p.saldo), marcas = marcasEje(Math.min(0, ...vals), Math.max(0, ...vals));
+    const y0 = marcas[0], y1 = marcas.at(-1);
+    const X = i => iz + (puntos.length === 1 ? 0 : (i * (w - iz - de)) / (puntos.length - 1));
+    const Y = v => ar + ((y1 - v) * (h - ar - ab)) / (y1 - y0 || 1);
+    const cada = Math.max(1, Math.ceil(puntos.length / Math.max(2, Math.floor((w - iz) / 52))));
+    cont.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" tabindex="0" role="img"
+        aria-label="Gráfica del saldo previsto. Usa las flechas izquierda y derecha para recorrer los meses; los mismos datos están en la tabla.">
+      ${marcas.map(m => `<line class="g-rejilla ${m === 0 ? 'g-cero' : ''}" x1="${iz}" x2="${w - de}" y1="${Y(m)}" y2="${Y(m)}"/>
+        <text class="g-eje" x="${iz - 8}" y="${Y(m)}" text-anchor="end" dominant-baseline="middle">${fmtEurCorto.format(m)}</text>`).join('')}
+      ${puntos.map((p, i) => (i % cada === 0 ? `<text class="g-eje" x="${X(i)}" y="${h - 8}" text-anchor="middle">${esc(p.etiqueta)}</text>` : '')).join('')}
+      <line class="g-guia" x1="0" x2="0" y1="${ar}" y2="${h - ab}" style="display:none"/>
+      <polyline class="g-linea" points="${puntos.map((p, i) => `${X(i)},${Y(p.saldo)}`).join(' ')}"/>
+      ${puntos.map((p, i) => `<circle class="g-punto ${p.saldo < 0 ? 'g-negativo' : ''}" cx="${X(i)}" cy="${Y(p.saldo)}" r="4"/>`).join('')}
+    </svg><div class="g-tip" aria-live="polite" hidden></div>`;
+    const svg = $('svg', cont), tip = $('.g-tip', cont), guia = $('.g-guia', svg), circulos = $$('.g-punto', svg);
+    let actual = -1;
+    const mostrar = i => {
+      actual = i;
+      circulos.forEach((c, j) => c.setAttribute('r', j === i ? 6 : 4));
+      if (i < 0) { tip.hidden = true; guia.style.display = 'none'; return; }
+      const p = puntos[i];
+      guia.setAttribute('x1', X(i)); guia.setAttribute('x2', X(i)); guia.style.display = '';
+      tip.innerHTML = `<strong>${esc(p.titulo)}</strong><br>Saldo: <span class="num ${p.saldo < 0 ? 'negativo' : ''}">${eur(p.saldo)}</span>${p.ingresos !== undefined
+        ? `<br><span class="muted">Ingresos del mes:</span> <span class="num">+${eur(p.ingresos)}</span><br><span class="muted">Gastos del mes:</span> <span class="num">−${eur(p.gastos)}</span>` : ''}`;
+      tip.hidden = false;
+      tip.style.left = `${Math.min(Math.max(0, X(i) - tip.offsetWidth / 2), w - tip.offsetWidth)}px`;
+      const arriba = Y(p.saldo) - tip.offsetHeight - 12;
+      tip.style.top = `${arriba >= 0 ? arriba : Y(p.saldo) + 14}px`;
+    };
+    const cercano = x => puntos.reduce((m, _, i) => (Math.abs(X(i) - x) < Math.abs(X(m) - x) ? i : m), 0);
+    svg.addEventListener('pointermove', e => mostrar(cercano(e.clientX - svg.getBoundingClientRect().left)));
+    svg.addEventListener('pointerdown', e => mostrar(cercano(e.clientX - svg.getBoundingClientRect().left)));
+    svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') mostrar(-1); });
+    svg.addEventListener('focus', () => mostrar(actual < 0 ? 0 : actual));
+    svg.addEventListener('blur', () => mostrar(-1));
+    svg.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); mostrar(Math.min(puntos.length - 1, Math.max(0, actual + (e.key === 'ArrowRight' ? 1 : -1)))); }
+      else if (e.key === 'Escape') mostrar(-1);
+    });
+  };
+  dibujar();
+  let ancho = cont.clientWidth;
+  const ro = new ResizeObserver(() => {
+    if (!cont.isConnected) return ro.disconnect();
+    if (Math.abs(cont.clientWidth - ancho) > 4) { ancho = cont.clientWidth; dibujar(); }
+  });
+  ro.observe(cont);
+}
+
+function pintarPrevision(cont, D, saldo0) {
+  const meses = [3, 6, 12].includes(Number(localStorage.getItem('prevision-meses'))) ? Number(localStorage.getItem('prevision-meses')) : 6;
+  const ym0 = mesDe(hoy()), fin = finDeMes(mesDe(sumarMeses(ym0 + '-01', meses - 1)));
+  const lista = ocurrencias(D, fin);
+  const { filas, minimo } = serieMensual(lista, saldo0, meses);
+  const sinFecha = D.subsPend.filter(s => !s.cobro_previsto);
+  const ed = puedeEditar(), saldoFin = filas.at(-1).saldo, ultimo = filas.at(-1).ym;
+  const porClave = new Map(lista.map(o => [o.clave, o]));
+  const cabecera = `<div class="encabezado-vista"><h2 id="t-prev">Previsión</h2>
+      ${ed ? `<button type="button" class="btn" id="b-nueva-prev">${ico('mas')} Añadir previsión</button>` : ''}</div>`;
+
+  if (!D.manuales.length && !D.facturas.length && !D.subsPend.length) {
+    cont.innerHTML = `<section class="seccion" aria-labelledby="t-prev"><h2 id="t-prev" style="margin-bottom:var(--space-4)">Previsión</h2>
+      <div class="vacio tarjeta">${ico('grafico')}<h3>Aún no hay nada previsto</h3>
+        <p>${ed ? 'Apunta lo que esperáis cobrar y pagar (cuotas, bodas, el director cada mes, el seguro cada año…) y verás cuánto dinero tendrá la coral en los próximos meses.'
+          : 'Cuando el tesorero apunte los ingresos y gastos previstos, aquí verás cuánto dinero tendrá la coral en los próximos meses.'}</p>
+        <p class="pequeno">Las facturas sin cobrar y lo que falte por cobrar de las subvenciones aparecerán solas.</p>
+        ${ed ? `<button type="button" class="btn btn-primario" id="b-nueva-prev-vacio">${ico('mas')} Añadir la primera previsión</button>` : ''}</div></section>`;
+    $('#b-nueva-prev-vacio', cont)?.addEventListener('click', () => formPrevision());
+    return;
+  }
+
+  const origenTxt = o => o.origen === 'factura' ? `${ico('factura', 'ico-s')} Factura sin cobrar`
+    : o.origen === 'subvencion' ? `${ico('subvencion', 'ico-s')} Subvención pendiente`
+    : o.prev.repeticion !== 'no' ? `${ico('recargar', 'ico-s')} ${REPETICION[o.prev.repeticion]}` : '';
+  const acciones = o => {
+    if (!ed) return '';
+    const ing = o.tipo === 'ingreso';
+    if (o.origen === 'prevision') return o.primera
+      ? `<button type="button" class="btn" data-cumplir="${o.clave}">${ico('ok', 'ico-s')} ${ing ? 'Ya se ha cobrado' : 'Ya se ha pagado'}</button>
+         <button type="button" class="btn btn-icono" data-editar-prev="${o.prev.id}" aria-label="Editar la previsión «${esc(o.concepto)}»">${ico('lapiz', 'ico-s')}</button>` : '';
+    if (o.origen === 'factura') return `<button type="button" class="btn" data-cobrar-fac="${o.clave}">${ico('ok', 'ico-s')} Registrar cobro</button>`;
+    return `<button type="button" class="btn" data-cobrar-sub="${o.sub.id}">${ico('ok', 'ico-s')} Registrar cobro</button>
+      <button type="button" class="btn btn-icono" data-fecha-sub="${o.sub.id}" aria-label="Cambiar la fecha prevista de cobro de «${esc(o.sub.convocatoria)}»">${ico('lapiz', 'ico-s')}</button>`;
+  };
+  const filaPrev = o => {
+    const ing = o.tipo === 'ingreso', acc = acciones(o), cat = o.prev?.categoria_id ? categoria(o.prev.categoria_id)?.nombre : '';
+    return `<li class="fila-prev"><div class="fila-prev-texto"><span class="concepto">${esc(o.concepto)}</span>
+        <span class="meta"><span>${fecha(o.fecha)}</span>${o.atrasada ? `<span class="etiqueta etiqueta-aviso">${ico('alerta', 'ico-s')} Atrasado</span>` : ''}
+          ${origenTxt(o) ? `<span class="con-icono">${origenTxt(o)}</span>` : ''}${cat ? `<span>${esc(cat)}</span>` : ''}</span></div>
+      <span class="importe num ${ing ? 'positivo' : 'negativo'}"><span class="sr">${ing ? 'Ingreso' : 'Gasto'} previsto de </span>${ing ? '+' : '−'}${eur(o.importe)}</span>
+      ${ed ? `<div class="fila-prev-acciones">${acc}</div>` : ''}</li>`;
+  };
+  const puntos = [{ etiqueta: 'Hoy', titulo: `Hoy, ${fecha(hoy())}`, saldo: saldo0 },
+    ...filas.map(f => ({ etiqueta: fmtMesCorto.format(fechaDeMes(f.ym)).replace('.', '') + (f.ym.endsWith('-01') ? ` ${f.ym.slice(2, 4)}` : ''),
+      titulo: `Final de ${nombreMes(f.ym).toLowerCase()}`, saldo: f.saldo, ingresos: f.ingresos, gastos: f.gastos }))];
+
+  cont.innerHTML = `<section class="seccion" aria-labelledby="t-prev">${cabecera}
+    <fieldset class="horizonte"><legend class="etiqueta-campo">Ver los próximos</legend>
+      <div class="segmentos">${[3, 6, 12].map(n => `<input type="radio" name="horiz" id="h-${n}" value="${n}" ${n === meses ? 'checked' : ''}><label for="h-${n}">${n} meses</label>`).join('')}</div></fieldset>
+    ${minimo.saldo < 0 ? `<div class="aviso aviso-error" style="margin-bottom:var(--space-4)">${ico('alerta')}
+      <p><strong>Con lo previsto, la coral se quedaría sin dinero.</strong> El ${fecha(minimo.fecha)} el saldo bajaría a <strong class="num">${eur(minimo.saldo)}</strong>.
+        Habría que adelantar algún cobro o retrasar algún gasto.</p></div>` : ''}
+    <div class="tarjeta">
+      <div class="prevision-resumen">
+        <div class="kpi"><span class="muted pequeno">Hoy</span><span class="cifra num ${saldo0 < 0 ? 'negativo' : ''}">${eur(saldo0)}</span></div>
+        <div class="kpi"><span class="muted pequeno">Previsto a final de ${nombreMes(ultimo).toLowerCase()}</span><span class="cifra num ${saldoFin < 0 ? 'negativo' : ''}">${eur(saldoFin)}</span></div>
+        <div class="kpi"><span class="muted pequeno">Punto más bajo</span><span class="cifra num ${minimo.saldo < 0 ? 'negativo' : ''}">${eur(minimo.saldo)}</span>
+          <span class="muted pequeno">${minimo.fecha === hoy() ? 'hoy' : `el ${fecha(minimo.fecha)}`}</span></div>
+      </div>
+      <div class="grafico" id="g-prev"></div>
+      <details class="detalle-tabla"><summary>Ver mes a mes en una tabla</summary>
+        <table class="tabla-memoria tabla-ejecucion"><caption class="sr">Previsión de tesorería mes a mes</caption>
+          <thead><tr><th scope="col">Mes</th><th scope="col">Ingresos</th><th scope="col">Gastos</th><th scope="col">Saldo al final</th></tr></thead>
+          <tbody>${filas.map(f => `<tr><th scope="row">${nombreMes(f.ym)}</th><td class="num">${f.ingresos ? '+' + eur(f.ingresos) : '—'}</td>
+            <td class="num">${f.gastos ? '−' + eur(f.gastos) : '—'}</td><td class="num ${f.saldo < 0 ? 'negativo' : ''}"><strong>${eur(f.saldo)}</strong></td></tr>`).join('')}</tbody>
+        </table></details>
+    </div>
+    ${sinFecha.length ? `<div class="aviso aviso-info" style="margin-top:var(--space-4)">${ico('subvencion')}<div>
+      <p>${sinFecha.length === 1 ? 'Esta subvención concedida no tiene' : 'Estas subvenciones concedidas no tienen'} fecha prevista de cobro, así que no cuenta${sinFecha.length === 1 ? '' : 'n'} en la previsión:</p>
+      <ul class="lista-sin-fecha">${sinFecha.map(s => `<li><a href="#subvencion?id=${s.id}">${esc(s.convocatoria)}</a> · faltan <span class="num">${eur(s.pendiente)}</span>
+        ${ed ? `<button type="button" class="btn btn-texto" data-fecha-sub="${s.id}">Poner fecha</button>` : ''}</li>`).join('')}</ul></div></div>` : ''}
+    <h3 class="mes-prev" id="t-prev-lista">Lo que se espera</h3>
+    ${filas.filter(f => f.items.length).map(f => `<h4 class="mes-prev-titulo">${nombreMes(f.ym)}</h4>
+      <ul class="lista-apuntes">${f.items.map(filaPrev).join('')}</ul>`).join('')
+      || `<p class="muted">No hay nada previsto en estos ${meses} meses.${ed ? ' Usa «Añadir previsión» para apuntar lo que esperáis.' : ''}</p>`}
+    <p class="muted pequeno nota-prev">Las facturas sin cobrar se esperan ${DIAS_COBRO_FACTURA} días después de su fecha. Lo que está atrasado cuenta como si llegara hoy.</p>
+  </section>`;
+
+  pintarGrafico($('#g-prev', cont), puntos);
+  $$('input[name=horiz]', cont).forEach(r => r.addEventListener('change', () => {
+    localStorage.setItem('prevision-meses', r.value);
+    pintarPrevision(cont, D, saldo0);
+    $(`#h-${r.value}`, cont)?.focus();
+  }));
+  $('#b-nueva-prev', cont)?.addEventListener('click', () => formPrevision());
+  $$('[data-editar-prev]', cont).forEach(b => b.addEventListener('click', () => formPrevision(D.manuales.find(p => p.id === b.dataset.editarPrev))));
+  $$('[data-cumplir]', cont).forEach(b => b.addEventListener('click', () => cumplirPrevision(porClave.get(b.dataset.cumplir).prev)));
+  $$('[data-cobrar-fac]', cont).forEach(b => b.addEventListener('click', () => formCobro(porClave.get(b.dataset.cobrarFac).doc, () => enrutar())));
+  $$('[data-cobrar-sub]', cont).forEach(b => b.addEventListener('click', () => {
+    const s = D.subsPend.find(x => x.id === b.dataset.cobrarSub); formCobroSubvencion(s, s.pendiente, () => enrutar());
+  }));
+  $$('[data-fecha-sub]', cont).forEach(b => b.addEventListener('click', () => formFechaSubvencion(D.subsPend.find(x => x.id === b.dataset.fechaSub))));
+}
+
+// Al cumplirse: una previsión única queda cumplida; una repetida pasa a la siguiente fecha (o termina si ya no hay más)
+async function avanzarPrevision(p) {
+  const antes = { fecha: p.fecha, estado: p.estado };
+  const sig = PASO_MESES[p.repeticion] ? sumarMeses(p.fecha, PASO_MESES[p.repeticion]) : null;
+  await q(sb.from('previsiones').update(sig && (!p.hasta || sig <= p.hasta) ? { fecha: sig } : { estado: 'cumplida' }).eq('id', p.id));
+  return () => q(sb.from('previsiones').update(antes).eq('id', p.id));
+}
+
+function cumplirPrevision(p) {
+  formMovimiento({ tipo: p.tipo, base: { importe: p.importe, fecha: hoy(), concepto: p.concepto, categoria_id: p.categoria_id, notas: p.notas },
+    alGuardar: () => avanzarPrevision(p) });
+}
+
+function formPrevision(p = null) {
+  const t0 = p?.tipo || 'gasto';
+  const d = dialogo({
+    titulo: p ? 'Editar previsión' : 'Añadir previsión', cerrarFuera: false,
+    cuerpo: `<form class="formulario" id="f-prev" novalidate>
+      <fieldset class="campo" style="border:0;padding:0;margin:0"><legend class="etiqueta-campo" style="margin-bottom:var(--space-1)">Qué se espera</legend>
+        <div class="segmentos">
+          <input type="radio" name="ptipo" id="pv-gasto" value="gasto" ${t0 === 'gasto' ? 'checked' : ''}><label for="pv-gasto">Un gasto</label>
+          <input type="radio" name="ptipo" id="pv-ingreso" value="ingreso" ${t0 === 'ingreso' ? 'checked' : ''}><label for="pv-ingreso">Un ingreso</label>
+        </div></fieldset>
+      <div class="campo"><label for="pv-concepto">Concepto</label>
+        <input id="pv-concepto" required maxlength="200" autocomplete="off" value="${esc(p?.concepto || '')}" placeholder="Ej.: Director (mensualidad)" aria-describedby="pv-concepto-err">
+        <p class="error" id="pv-concepto-err" hidden></p></div>
+      <div class="fila-campos">
+        <div class="campo"><label for="pv-importe">Importe (€)</label>
+          <input id="pv-importe" class="input-importe" inputmode="decimal" autocomplete="off" required placeholder="0,00" value="${p ? numInput(p.importe) : ''}" aria-describedby="pv-importe-err">
+          <p class="error" id="pv-importe-err" hidden></p></div>
+        <div class="campo"><label for="pv-fecha" id="pv-fecha-label">Fecha prevista</label>
+          <input id="pv-fecha" type="date" required value="${p?.fecha || ''}" aria-describedby="pv-fecha-err"><p class="error" id="pv-fecha-err" hidden></p></div>
+      </div>
+      <div class="campo"><label for="pv-cat">Categoría</label>
+        <select id="pv-cat" aria-describedby="pv-cat-ayuda"></select><p class="ayuda" id="pv-cat-ayuda">Opcional. Se usará al apuntarlo en el libro.</p></div>
+      <div class="fila-campos">
+        <div class="campo"><label for="pv-rep">Se repite</label>
+          <select id="pv-rep">${Object.entries(REPETICION).map(([k, v]) => `<option value="${k}" ${(p?.repeticion || 'no') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="campo" id="pv-hasta-campo"><label for="pv-hasta">Hasta</label>
+          <input id="pv-hasta" type="date" value="${p?.hasta || ''}" aria-describedby="pv-hasta-ayuda pv-hasta-err">
+          <p class="ayuda" id="pv-hasta-ayuda">Opcional. Vacío: sin fecha de fin.</p><p class="error" id="pv-hasta-err" hidden></p></div>
+      </div>
+      <div class="campo"><label for="pv-notas">Notas</label><textarea id="pv-notas" maxlength="1000" aria-describedby="pv-notas-ayuda">${esc(p?.notas || '')}</textarea>
+        <p class="ayuda" id="pv-notas-ayuda">Opcional.</p></div>
+      ${p ? `<div class="acciones-secundarias">
+        ${p.repeticion !== 'no' ? `<button type="button" class="btn" id="pv-saltar">${ico('traspaso', 'ico-s')} Saltar la del ${fecha(p.fecha)}</button>` : ''}
+        <button type="button" class="btn btn-texto texto-peligro" id="pv-quitar">${ico('papelera', 'ico-s')} Quitar previsión</button></div>` : ''}
+      <div class="aviso aviso-error" id="pv-error" role="alert" hidden></div>
+    </form>`,
+    pie: `<button type="button" class="btn" data-cerrar>Cancelar</button>
+      <button type="submit" form="f-prev" class="btn btn-primario">${p ? 'Guardar cambios' : 'Añadir previsión'}</button>`,
+  });
+  const f = $('#f-prev', d), con = $('#pv-concepto', f), imp = $('#pv-importe', f), fec = $('#pv-fecha', f), rep = $('#pv-rep', f), hasta = $('#pv-hasta', f), cat = $('#pv-cat', f);
+  const tipoActual = () => $('input[name=ptipo]:checked', f).value;
+  const pintarTipo = () => {
+    const t = tipoActual(), previa = cat.value || p?.categoria_id;
+    cat.innerHTML = '<option value="">Sin categoría</option>' + E.categorias.filter(c => c.tipo === t && (c.activa || c.id === p?.categoria_id))
+      .map(c => `<option value="${c.id}" ${c.id === previa ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('');
+    con.placeholder = t === 'gasto' ? 'Ej.: Director (mensualidad)' : 'Ej.: Boda en la ermita';
+  };
+  const pintarRep = () => {
+    $('#pv-hasta-campo', f).hidden = rep.value === 'no';
+    $('#pv-fecha-label', f).textContent = rep.value === 'no' ? 'Fecha prevista' : 'Próxima vez';
+  };
+  $$('input[name=ptipo]', f).forEach(r => r.addEventListener('change', pintarTipo));
+  rep.addEventListener('change', pintarRep);
+  pintarTipo(); pintarRep();
+
+  const validar = {
+    concepto: () => { mostrarError(con, con.value.trim() ? '' : 'Escribe un concepto para reconocer la previsión.'); return !!con.value.trim(); },
+    importe: () => { const n = parseImporte(imp.value); mostrarError(imp, !imp.value.trim() ? 'Escribe el importe.' : !(n > 0) ? 'Escribe un importe mayor que cero, por ejemplo 125,50.' : ''); return n > 0; },
+    fecha: () => { mostrarError(fec, fec.value ? '' : 'Elige cuándo se espera.'); return !!fec.value; },
+    hasta: () => { const ok = rep.value === 'no' || !hasta.value || !fec.value || hasta.value >= fec.value; mostrarError(hasta, ok ? '' : 'Tiene que ser después de la próxima vez.'); return ok; },
+  };
+  con.addEventListener('blur', validar.concepto);
+  imp.addEventListener('blur', () => { if (validar.importe()) imp.value = numInput(parseImporte(imp.value)); });
+  fec.addEventListener('blur', validar.fecha);
+  hasta.addEventListener('blur', validar.hasta);
+  const fallo = err => { const box = $('#pv-error', f); box.innerHTML = `${ico('alerta')}<p>${esc(mensajeError(err))}</p>`; box.hidden = false; };
+
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (Object.values(validar).map(fn => fn()).includes(false)) return f.querySelector('[aria-invalid="true"]')?.focus();
+    const datos = { tipo: tipoActual(), concepto: con.value.trim(), importe: parseImporte(imp.value), fecha: fec.value, categoria_id: cat.value || null,
+      repeticion: rep.value, hasta: rep.value === 'no' ? null : hasta.value || null, notas: $('#pv-notas', f).value.trim() || null };
+    await conBoton(d.querySelector('[type=submit]'), async () => {
+      try {
+        if (p) {
+          const antes = Object.fromEntries(Object.keys(datos).map(k => [k, p[k]]));
+          await q(sb.from('previsiones').update(datos).eq('id', p.id));
+          d.close(); enrutar();
+          tostada('Previsión actualizada', { deshacer: async () => { await q(sb.from('previsiones').update(antes).eq('id', p.id)); enrutar(); } });
+        } else {
+          const nueva = await q(sb.from('previsiones').insert(datos).select().single());
+          d.close(); enrutar();
+          tostada('Previsión añadida', { deshacer: async () => { await q(sb.from('previsiones').update({ estado: 'quitada' }).eq('id', nueva.id)); enrutar(); } });
+        }
+      } catch (err) { fallo(err); }
+    });
+  });
+  $('#pv-quitar', f)?.addEventListener('click', async e => {
+    await conBoton(e.currentTarget, async () => {
+      try {
+        await q(sb.from('previsiones').update({ estado: 'quitada' }).eq('id', p.id));
+        d.close(); enrutar();
+        tostada(`Previsión «${p.concepto}» quitada`, { deshacer: async () => { await q(sb.from('previsiones').update({ estado: 'activa' }).eq('id', p.id)); enrutar(); } });
+      } catch (err) { fallo(err); }
+    });
+  });
+  $('#pv-saltar', f)?.addEventListener('click', async e => {
+    await conBoton(e.currentTarget, async () => {
+      try {
+        const deshacer = await avanzarPrevision(p);
+        d.close(); enrutar();
+        tostada(`Saltada la del ${fecha(p.fecha)}`, { deshacer: async () => { await deshacer(); enrutar(); } });
+      } catch (err) { fallo(err); }
+    });
+  });
+  con.focus();
+}
+
+function formFechaSubvencion(s) {
+  const d = dialogo({
+    titulo: 'Fecha prevista de cobro', cerrarFuera: false,
+    cuerpo: `<form class="formulario" id="f-fsub" novalidate>
+      <p>${esc(s.convocatoria)} (${esc(s.organismo)}): falta por cobrar <strong class="num">${eur(s.pendiente)}</strong>.</p>
+      <div class="campo"><label for="fs-fecha">¿Cuándo esperáis cobrarlo?</label>
+        <input id="fs-fecha" type="date" value="${s.cobro_previsto || ''}" aria-describedby="fs-ayuda"><p class="ayuda" id="fs-ayuda">Déjalo vacío si no lo sabéis: no contará en la previsión.</p></div>
+      <div class="aviso aviso-error" id="fs-error" role="alert" hidden></div></form>`,
+    pie: `<button type="button" class="btn" data-cerrar>Cancelar</button><button type="submit" form="f-fsub" class="btn btn-primario">Guardar fecha</button>`,
+  });
+  $('#f-fsub', d).addEventListener('submit', async e => {
+    e.preventDefault();
+    await conBoton(d.querySelector('[type=submit]'), async () => {
+      try {
+        await q(sb.from('subvenciones').update({ cobro_previsto: $('#fs-fecha', d).value || null }).eq('id', s.id));
+        d.close(); enrutar(); tostada('Fecha prevista guardada');
+      } catch (err) { const box = $('#fs-error', d); box.innerHTML = `${ico('alerta')}<p>${esc(mensajeError(err))}</p>`; box.hidden = false; }
+    });
+  });
+  $('#fs-fecha', d).focus();
 }
 
 // ======================================================================
@@ -1398,7 +1785,7 @@ function gestionarUsuario(p) {
 
 async function copiaSeguridad() {
   try {
-    const tablas = ['ajustes', 'cuentas', 'categorias', 'movimientos', 'justificantes', 'conciliaciones', 'clientes', 'documentos', 'recibos', 'subvenciones', 'subvencion_gastos', 'subvencion_documentos', 'memorias', 'presupuesto_lineas', 'perfiles', 'historial'];
+    const tablas = ['ajustes', 'cuentas', 'categorias', 'movimientos', 'justificantes', 'conciliaciones', 'clientes', 'documentos', 'recibos', 'subvenciones', 'subvencion_gastos', 'subvencion_documentos', 'memorias', 'presupuesto_lineas', 'previsiones', 'perfiles', 'historial'];
     const datos = {};
     for (const t of tablas) datos[t] = await q(sb.from(t).select('*').limit(100000));
     descargar(`copia-cuentas-coral-${hoy()}.json`, JSON.stringify({ fecha: new Date().toISOString(), version: 1, datos }, null, 1), 'application/json');
@@ -1438,6 +1825,14 @@ function describir(h) {
   if (h.tabla === 'justificantes') return h.accion === 'alta' ? `Añadió el justificante «${d.nombre}»` : `Quitó el justificante «${a.nombre}»`;
   if (h.tabla === 'conciliaciones') return `Cuadró ${cuenta(d.cuenta_id)?.nombre || 'una cuenta'} a ${fecha(d.fecha)}: real ${eur(d.saldo_extracto)}, apuntado ${eur(d.saldo_app)}`;
   if (h.tabla === 'ajustes') return 'Cambió los ajustes de la coral';
+  if (h.tabla === 'previsiones') {
+    const x = h.despues || h.antes || {};
+    if (h.accion === 'alta') return `Añadió la previsión «${x.concepto}» (${eur(x.importe)}, ${(REPETICION[x.repeticion] || '').toLowerCase()})`;
+    if (h.accion === 'baja') return `Borró la previsión «${x.concepto}»`;
+    if (a.estado !== x.estado) return { cumplida: `Dio por cumplida la previsión «${x.concepto}»`, quitada: `Quitó la previsión «${x.concepto}»` }[x.estado] || `Recuperó la previsión «${x.concepto}»`;
+    if (a.fecha !== x.fecha && a.importe === x.importe && a.concepto === x.concepto) return `Previsión «${x.concepto}»: la próxima vez pasa al ${fecha(x.fecha)}`;
+    return `Modificó la previsión «${x.concepto}»`;
+  }
   if (h.tabla === 'documentos') return describirDocumento(h);
   if (h.tabla === 'subvenciones') {
     const x = h.despues || h.antes || {};
